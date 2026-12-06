@@ -1,0 +1,530 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create project
+        run: |
+          mkdir -p proj/app
+          cat > proj/app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.raspisanie"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.raspisanie"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main
+          cat > proj/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="Расписание"
+                  android:allowBackup="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <receiver
+                      android:name=".ScheduleWidget"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                          <action android:name="android.intent.action.DATE_CHANGED" />
+                          <action android:name="android.intent.action.TIME_SET" />
+                          <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.appwidget.provider"
+                          android:resource="@xml/widget_info" />
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p proj/app/src/main/java/com/example/raspisanie
+          cat > proj/app/src/main/java/com/example/raspisanie/MainActivity.kt <<'EOF'
+          package com.example.raspisanie
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.TimePickerDialog
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.ViewGroup
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Spinner
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.util.UUID
+
+          class MainActivity : Activity() {
+
+              private var items: MutableList<Item> = mutableListOf()
+              private var selDay = 0
+              private lateinit var dayRow: LinearLayout
+              private lateinit var listBox: LinearLayout
+
+              private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+              private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  items = Store.load(this)
+                  selDay = Store.todayIndex()
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setBackgroundColor(Color.parseColor("#12121C"))
+                  root.setPadding(dp(12), dp(40), dp(12), dp(12))
+
+                  val header = TextView(this)
+                  header.text = "Расписание"
+                  header.textSize = 24f
+                  header.setTextColor(Color.WHITE)
+                  header.setPadding(dp(4), 0, 0, dp(12))
+                  root.addView(header)
+
+                  dayRow = LinearLayout(this)
+                  dayRow.orientation = LinearLayout.HORIZONTAL
+                  for (d in 0..6) {
+                      val tv = TextView(this)
+                      tv.text = Store.DAYS_SHORT[d]
+                      tv.gravity = Gravity.CENTER
+                      tv.textSize = 15f
+                      tv.setPadding(0, dp(10), 0, dp(10))
+                      tv.setOnClickListener {
+                          selDay = d
+                          refresh()
+                      }
+                      val lp = LinearLayout.LayoutParams(0, WRAP, 1f)
+                      lp.setMargins(dp(2), 0, dp(2), 0)
+                      dayRow.addView(tv, lp)
+                  }
+                  root.addView(dayRow)
+
+                  val scroll = ScrollView(this)
+                  listBox = LinearLayout(this)
+                  listBox.orientation = LinearLayout.VERTICAL
+                  listBox.setPadding(0, dp(12), 0, dp(12))
+                  scroll.addView(listBox)
+                  root.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
+
+                  val add = Button(this)
+                  add.text = "+ Добавить занятие"
+                  add.setOnClickListener { showDialog(null) }
+                  root.addView(add, LinearLayout.LayoutParams(MATCH, WRAP))
+
+                  setContentView(root)
+                  refresh()
+              }
+
+              private fun refresh() {
+                  for (i in 0 until dayRow.childCount) {
+                      val tv = dayRow.getChildAt(i) as TextView
+                      val selected = (i == selDay)
+                      tv.setBackgroundColor(Color.parseColor(if (selected) "#3D5AFE" else "#1E1E2E"))
+                      tv.setTextColor(Color.WHITE)
+                  }
+
+                  listBox.removeAllViews()
+                  val list = items.filter { it.day == selDay }.sortedBy { it.minutes }
+
+                  if (list.isEmpty()) {
+                      val empty = TextView(this)
+                      empty.text = "В этот день пусто.\nНажми «+ Добавить занятие»."
+                      empty.textSize = 16f
+                      empty.setTextColor(Color.parseColor("#9AA0B4"))
+                      empty.setPadding(dp(4), dp(8), 0, 0)
+                      listBox.addView(empty)
+                  }
+
+                  for (item in list) {
+                      val row = LinearLayout(this)
+                      row.orientation = LinearLayout.VERTICAL
+                      row.setBackgroundColor(Color.parseColor("#1E1E2E"))
+                      row.setPadding(dp(14), dp(12), dp(14), dp(12))
+
+                      val t = TextView(this)
+                      t.text = Store.fmt(item.minutes) + "   " + item.title
+                      t.textSize = 18f
+                      t.setTextColor(Color.WHITE)
+                      row.addView(t)
+
+                      if (item.note.isNotEmpty()) {
+                          val n = TextView(this)
+                          n.text = item.note
+                          n.textSize = 14f
+                          n.setTextColor(Color.parseColor("#9AA0B4"))
+                          row.addView(n)
+                      }
+
+                      row.setOnClickListener { showDialog(item) }
+                      val lp = LinearLayout.LayoutParams(MATCH, WRAP)
+                      lp.setMargins(0, 0, 0, dp(8))
+                      listBox.addView(row, lp)
+                  }
+
+                  ScheduleWidget.refresh(this)
+              }
+
+              private fun showDialog(existing: Item?) {
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  box.setPadding(dp(20), dp(8), dp(20), 0)
+
+                  val title = EditText(this)
+                  title.hint = "Название (например, Математика)"
+                  title.setSingleLine()
+                  if (existing != null) title.setText(existing.title)
+
+                  val note = EditText(this)
+                  note.hint = "Заметка или кабинет (необязательно)"
+                  note.setSingleLine()
+                  if (existing != null) note.setText(existing.note)
+
+                  val daySpin = Spinner(this)
+                  daySpin.adapter = ArrayAdapter(
+                      this,
+                      android.R.layout.simple_spinner_dropdown_item,
+                      Store.DAYS_FULL
+                  )
+                  daySpin.setSelection(if (existing != null) existing.day else selDay)
+
+                  var minutes = if (existing != null) existing.minutes else 9 * 60
+                  val timeBtn = Button(this)
+                  timeBtn.text = "Время: " + Store.fmt(minutes)
+                  timeBtn.setOnClickListener {
+                      TimePickerDialog(
+                          this@MainActivity,
+                          { _, h, m ->
+                              minutes = h * 60 + m
+                              timeBtn.text = "Время: " + Store.fmt(minutes)
+                          },
+                          minutes / 60,
+                          minutes % 60,
+                          true
+                      ).show()
+                  }
+
+                  box.addView(title)
+                  box.addView(note)
+                  box.addView(daySpin)
+                  box.addView(timeBtn)
+
+                  val builder = AlertDialog.Builder(this)
+                  builder.setTitle(if (existing == null) "Новое занятие" else "Изменить занятие")
+                  builder.setView(box)
+                  builder.setNegativeButton("Отмена", null)
+                  builder.setPositiveButton("Сохранить") { _, _ ->
+                      val t = title.text.toString().trim()
+                      if (t.isEmpty()) {
+                          Toast.makeText(this, "Введите название", Toast.LENGTH_SHORT).show()
+                      } else {
+                          if (existing != null) {
+                              items.removeAll { it.id == existing.id }
+                          }
+                          val id = if (existing != null) existing.id else UUID.randomUUID().toString()
+                          val day = daySpin.selectedItemPosition
+                          items.add(Item(id, day, minutes, t, note.text.toString().trim()))
+                          Store.save(this, items)
+                          selDay = day
+                          refresh()
+                      }
+                  }
+                  if (existing != null) {
+                      builder.setNeutralButton("Удалить") { _, _ ->
+                          items.removeAll { it.id == existing.id }
+                          Store.save(this, items)
+                          refresh()
+                      }
+                  }
+                  builder.show()
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main/java/com/example/raspisanie
+          cat > proj/app/src/main/java/com/example/raspisanie/ScheduleWidget.kt <<'EOF'
+          package com.example.raspisanie
+
+          import android.app.PendingIntent
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.widget.RemoteViews
+          import java.util.Calendar
+
+          class ScheduleWidget : AppWidgetProvider() {
+
+              override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
+                  for (id in ids) {
+                      manager.updateAppWidget(id, build(context))
+                  }
+              }
+
+              override fun onReceive(context: Context, intent: Intent) {
+                  super.onReceive(context, intent)
+                  val a = intent.action
+                  if (a == Intent.ACTION_DATE_CHANGED ||
+                      a == Intent.ACTION_TIME_CHANGED ||
+                      a == Intent.ACTION_TIMEZONE_CHANGED
+                  ) {
+                      refresh(context)
+                  }
+              }
+
+              companion object {
+                  fun refresh(context: Context) {
+                      val manager = AppWidgetManager.getInstance(context)
+                      val ids = manager.getAppWidgetIds(ComponentName(context, ScheduleWidget::class.java))
+                      for (id in ids) {
+                          manager.updateAppWidget(id, build(context))
+                      }
+                  }
+
+                  private fun build(context: Context): RemoteViews {
+                      val views = RemoteViews(context.packageName, R.layout.widget)
+
+                      val day = Store.todayIndex()
+                      val cal = Calendar.getInstance()
+                      val nowMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+
+                      val list = Store.load(context).filter { it.day == day }.sortedBy { it.minutes }
+                      val nextId = list.firstOrNull { it.minutes >= nowMin }?.id
+
+                      views.setTextViewText(R.id.w_title, "Сегодня · " + Store.DAYS_FULL[day])
+
+                      val text = if (list.isEmpty()) {
+                          "Занятий нет"
+                      } else {
+                          list.joinToString("\n") { item ->
+                              val mark = if (item.id == nextId) "▶ " else "    "
+                              val note = if (item.note.isNotEmpty()) " (" + item.note + ")" else ""
+                              mark + Store.fmt(item.minutes) + "  " + item.title + note
+                          }
+                      }
+                      views.setTextViewText(R.id.w_body, text)
+
+                      val intent = Intent(context, MainActivity::class.java)
+                      val pi = PendingIntent.getActivity(
+                          context,
+                          0,
+                          intent,
+                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      )
+                      views.setOnClickPendingIntent(R.id.w_root, pi)
+                      return views
+                  }
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main/java/com/example/raspisanie
+          cat > proj/app/src/main/java/com/example/raspisanie/Store.kt <<'EOF'
+          package com.example.raspisanie
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.util.Calendar
+
+          data class Item(
+              val id: String,
+              val day: Int,
+              val minutes: Int,
+              val title: String,
+              val note: String
+          )
+
+          object Store {
+              val DAYS_SHORT = arrayOf("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+              val DAYS_FULL = arrayOf(
+                  "Понедельник", "Вторник", "Среда", "Четверг",
+                  "Пятница", "Суббота", "Воскресенье"
+              )
+
+              private const val PREFS = "schedule"
+              private const val KEY = "items"
+
+              fun fmt(min: Int): String {
+                  val h = min / 60
+                  val m = min % 60
+                  return (if (h < 10) "0" else "") + h + ":" + (if (m < 10) "0" else "") + m
+              }
+
+              fun todayIndex(): Int {
+                  val dow = Calendar.getInstance().get(Calendar.DAY_OF_WEEK)
+                  return (dow + 5) % 7
+              }
+
+              fun load(ctx: Context): MutableList<Item> {
+                  val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .getString(KEY, "[]") ?: "[]"
+                  val list = mutableListOf<Item>()
+                  try {
+                      val arr = JSONArray(raw)
+                      for (i in 0 until arr.length()) {
+                          val o = arr.getJSONObject(i)
+                          list.add(
+                              Item(
+                                  o.getString("id"),
+                                  o.getInt("day"),
+                                  o.getInt("min"),
+                                  o.getString("title"),
+                                  o.optString("note", "")
+                              )
+                          )
+                      }
+                  } catch (e: Exception) {
+                      // повреждённые данные игнорируем
+                  }
+                  return list
+              }
+
+              fun save(ctx: Context, items: List<Item>) {
+                  val arr = JSONArray()
+                  for (item in items) {
+                      val o = JSONObject()
+                      o.put("id", item.id)
+                      o.put("day", item.day)
+                      o.put("min", item.minutes)
+                      o.put("title", item.title)
+                      o.put("note", item.note)
+                      arr.put(o)
+                  }
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .edit()
+                      .putString(KEY, arr.toString())
+                      .apply()
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main/res/drawable
+          cat > proj/app/src/main/res/drawable/widget_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#E61E1E2E" />
+              <corners android:radius="18dp" />
+          </shape>
+          EOF
+          mkdir -p proj/app/src/main/res/layout
+          cat > proj/app/src/main/res/layout/widget.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/w_root"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:padding="12dp"
+              android:background="@drawable/widget_bg">
+
+              <TextView
+                  android:id="@+id/w_title"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:textSize="14sp"
+                  android:textStyle="bold"
+                  android:textColor="#FF9AB4FF" />
+
+              <TextView
+                  android:id="@+id/w_body"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="6dp"
+                  android:textSize="14sp"
+                  android:textColor="#FFFFFFFF" />
+          </LinearLayout>
+          EOF
+          mkdir -p proj/app/src/main/res/xml
+          cat > proj/app/src/main/res/xml/widget_info.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp"
+              android:minHeight="110dp"
+              android:updatePeriodMillis="1800000"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen"
+              android:initialLayout="@layout/widget" />
+          EOF
+          mkdir -p proj
+          cat > proj/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          mkdir -p proj
+          cat > proj/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          EOF
+          mkdir -p proj
+          cat > proj/settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Raspisanie"
+          include(":app")
+          EOF
+      - name: Build
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Raspisanie-APK
+          path: proj/app/build/outputs/apk/debug/app-debug.apk
